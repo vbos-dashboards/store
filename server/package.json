@@ -1,7 +1,7 @@
 {
-    "name": "kava-sales-backend",
+    "name": "vbos-store-backend",
     "version": "1.0.0",
-    "description": "Backend API for Kava Sales Book",
+    "description": "Backend API for VBOS Coop Store",
     "main": "index.js",
     "scripts": {
         "start": "node index.js"

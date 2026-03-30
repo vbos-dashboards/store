@@ -1,4 +1,4 @@
-// ===== Kava Sales Book - Application Logic =====
+// ===== VBOS Store - Application Logic =====
 
 (function () {
     'use strict';
@@ -19,22 +19,26 @@
     }
 
     async function loadAllData() {
-        const [s, e, d, m] = await Promise.all([
-            api('/sales'), api('/expenses'), api('/debts'), api('/members')
+        const [s, e, d, m, p, im] = await Promise.all([
+            api('/sales'), api('/expenses'), api('/debts'), api('/members'), api('/products'), api('/inventory/movements')
         ]);
-        sales = s; expenses = e; debts = d; members = m;
+        sales = s; expenses = e; debts = d; members = m; products = p; inventoryMovements = im;
     }
 
     let sales = [];
     let expenses = [];
     let debts = [];
     let members = [];
+    let products = [];
+    let inventoryMovements = [];
     let activeFilter = null;
     let currentRole = null;
+    let currentMemberId = null;
     let failedAttempts = 0;
     let lockoutUntil = 0;
     let sessionTimer = null;
     let sessionEndTime = 0;
+    let lowStockThresholdKg = 20;
 
     // ---- DOM Helpers ----
     const $ = (sel) => document.querySelector(sel);
@@ -109,7 +113,8 @@
         const profit = totalSales - totalExpenses;
 
         $('#totalSales').textContent = formatCurrency(totalSales);
-        $('#totalKilos').textContent = totalKilos.toFixed(2) + ' kg';
+        const totalKilosEl = $('#totalKilos');
+        if (totalKilosEl) totalKilosEl.textContent = totalKilos.toFixed(2) + ' kg';
         $('#totalExpenses').textContent = formatCurrency(totalExpenses);
 
         const profitEl = $('#netProfit');
@@ -117,11 +122,49 @@
         profitEl.classList.toggle('negative', profit < 0);
         profitEl.classList.toggle('text-success', profit >= 0);
         profitEl.classList.toggle('text-danger', profit < 0);
+
+        updateManagerDashboard(fs, fe, totalSales, profit);
+    }
+
+    function updateManagerDashboard(fs, fe, totalSales, profit) {
+        const today = todayISO();
+        const last7 = new Date();
+        last7.setDate(last7.getDate() - 6);
+        const last7ISO = last7.toISOString().split('T')[0];
+
+        const salesToday = sales
+            .filter(s => s.date === today)
+            .reduce((sum, s) => sum + (s.amount || (s.kilos || 0) * (s.pricePerKilo || 0)), 0);
+        const itemsSoldToday = sales.filter(s => s.date === today).length;
+        const weeklyRevenue = sales
+            .filter(s => s.date >= last7ISO && s.date <= today)
+            .reduce((sum, s) => sum + (s.amount || (s.kilos || 0) * (s.pricePerKilo || 0)), 0);
+
+        const stockQtyTotal = products.reduce((sum, p) => sum + (p.stockQty || 0), 0);
+        const inventoryValue = products.reduce((sum, p) => sum + ((p.stockQty || 0) * (p.buyingPrice || 0)), 0);
+        const lowStockItems = products.filter(p => (p.stockQty || 0) < (p.minStock || 20));
+        const profitMargin = totalSales > 0 ? (profit / totalSales) * 100 : 0;
+        const lowStockText = lowStockItems.length ? (lowStockItems.length + ' item(s) low') : 'Normal';
+
+        $('#mgrDailySales').textContent = formatCurrency(salesToday);
+        $('#mgrWeeklyRevenue').textContent = formatCurrency(weeklyRevenue);
+        $('#mgrStockLevel').textContent = stockQtyTotal.toFixed(2);
+        $('#mgrLowStock').textContent = lowStockText;
+        $('#mgrProfitMargin').textContent = profitMargin.toFixed(1) + '%';
+        $('#mgrItemsSoldToday').textContent = String(itemsSoldToday);
+        const mgrTopProductEl = $('#mgrTopProduct');
+        if (mgrTopProductEl) mgrTopProductEl.textContent = 'Store Item';
+        $('#mgrInventoryValue').textContent = formatCurrency(inventoryValue);
+
+        const marginEl = $('#mgrProfitMargin');
+        marginEl.classList.toggle('text-success', profitMargin >= 0);
+        marginEl.classList.toggle('text-danger', profitMargin < 0);
     }
 
     // ---- Sale Form ----
     function initSaleForm() {
         const saleDate = $('#saleDate');
+        const saleProduct = $('#saleProduct');
         const saleKilos = $('#saleKilos');
         const saleCostPerKilo = $('#saleCostPerKilo');
         const saleAmount = $('#saleAmount');
@@ -134,25 +177,34 @@
 
         function updateSaleCalc() {
             const kilos = parseFloat(saleKilos.value) || 0;
-            const costPerKilo = parseFloat(saleCostPerKilo.value) || 0;
-            const earned = parseFloat(saleAmount.value) || 0;
-            const purchaseCost = kilos * costPerKilo;
+            const unitPrice = parseFloat(saleCostPerKilo.value) || 0;
+            const earned = kilos * unitPrice;
+            saleAmount.value = earned > 0 ? String(Math.round(earned)) : '';
+            const selected = products.find(p => p.id === saleProduct.value);
+            const buyingPrice = selected ? (+selected.buyingPrice || 0) : 0;
+            const purchaseCost = kilos * buyingPrice;
             const profit = earned - purchaseCost;
             salePurchaseCost.textContent = formatCurrency(purchaseCost);
             saleNightProfit.textContent = formatCurrency(profit);
             saleNightProfit.className = 'fs-5 fw-bold ' + (profit >= 0 ? 'text-success' : 'text-danger');
         }
+        saleProduct.addEventListener('change', () => {
+            const selected = products.find(p => p.id === saleProduct.value);
+            if (selected) {
+                saleCostPerKilo.value = String(Math.round(+selected.sellingPrice || 0));
+            }
+            updateSaleCalc();
+        });
         saleKilos.addEventListener('input', updateSaleCalc);
         saleCostPerKilo.addEventListener('input', updateSaleCalc);
-        saleAmount.addEventListener('input', updateSaleCalc);
 
         saleForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const kilos = parseFloat(saleKilos.value);
             const costPerKilo = parseFloat(saleCostPerKilo.value);
-            const amount = parseFloat(saleAmount.value);
-            if (!kilos || kilos <= 0) { showToast('Please enter valid kilos', true); return; }
-            if (!costPerKilo || costPerKilo <= 0) { showToast('Please enter cost per kilo', true); return; }
+            const amount = (parseFloat(saleKilos.value) || 0) * (parseFloat(saleCostPerKilo.value) || 0);
+            if (!kilos || kilos <= 0) { showToast('Please enter a valid quantity', true); return; }
+            if (!costPerKilo || costPerKilo <= 0) { showToast('Please enter a valid unit price', true); return; }
             if (!amount || amount <= 0) { showToast('Please enter a valid amount earned', true); return; }
 
             await api('/sales', {
@@ -162,12 +214,29 @@
             });
             saleForm.reset();
             saleDate.value = todayISO();
+            saleProduct.value = '';
             salePurchaseCost.textContent = '0 VT';
             saleNightProfit.textContent = '0 VT';
             saleNightProfit.className = 'fs-5 fw-bold text-success';
-            showToast('Nightly sales recorded!');
+            showToast('Daily sales recorded!');
             await refreshAll();
         });
+    }
+
+    function populateSaleProductDropdown() {
+        const sel = $('#saleProduct');
+        if (!sel) return;
+        const currentVal = sel.value;
+        sel.innerHTML = '<option value="">-- Select Product --</option>';
+        [...products]
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''))
+            .forEach(p => {
+                const opt = document.createElement('option');
+                opt.value = p.id;
+                opt.textContent = `${p.productId} - ${p.name}`;
+                sel.appendChild(opt);
+            });
+        if (currentVal) sel.value = currentVal;
     }
 
     // ---- Expense Form ----
@@ -250,6 +319,9 @@
             } else if (pendingDeleteType === 'member') {
                 await api('/members/' + pendingDeleteId, { method: 'DELETE' });
                 showToast('Member removed');
+            } else if (pendingDeleteType === 'product') {
+                await api('/products/' + pendingDeleteId, { method: 'DELETE' });
+                showToast('Product deleted');
             }
             deleteModal.hide();
             pendingDeleteType = null;
@@ -296,6 +368,24 @@
         const noMsg = $('#noExpensesMsg');
         noMsg.style.display = fe.length ? 'none' : 'block';
         tbody.innerHTML = '';
+
+        const totals = fe.reduce((acc, e) => {
+            const c = String(e.category || '').toLowerCase();
+            if (c === 'transport') acc.transport += (+e.amount || 0);
+            if (c === 'electricity' || c === 'electricity bill') acc.electricity += (+e.amount || 0);
+            if (c === 'staff wages') acc.staffWages += (+e.amount || 0);
+            if (c === 'shop rent' || c === 'rent') acc.shopRent += (+e.amount || 0);
+            return acc;
+        }, { transport: 0, electricity: 0, staffWages: 0, shopRent: 0 });
+
+        const expTransportTotal = $('#expTransportTotal');
+        const expElectricityTotal = $('#expElectricityTotal');
+        const expStaffWagesTotal = $('#expStaffWagesTotal');
+        const expShopRentTotal = $('#expShopRentTotal');
+        if (expTransportTotal) expTransportTotal.textContent = formatCurrency(totals.transport);
+        if (expElectricityTotal) expElectricityTotal.textContent = formatCurrency(totals.electricity);
+        if (expStaffWagesTotal) expStaffWagesTotal.textContent = formatCurrency(totals.staffWages);
+        if (expShopRentTotal) expShopRentTotal.textContent = formatCurrency(totals.shopRent);
 
         fe.forEach(e => {
             const tr = document.createElement('tr');
@@ -427,7 +517,7 @@
                 <div class="report-header">
                     <img src="logo.png" alt="Logo" class="report-logo">
                     <h2>Indigenous Trade Limited</h2>
-                    <h3>Manples Kava Coop</h3>
+                    <h3>VBOS Cooperative Store</h3>
                     <p class="report-period">Monthly Report &mdash; ${escapeHtml(monthName)}</p>
                     <p class="report-date">Generated: ${today}</p>
                 </div>
@@ -629,6 +719,7 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         memberForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const memberId = memberIdInput.value.trim();
+            const pin = ($('#memberPinInput').value || '').trim() || '0000';
             const name = $('#memberName').value.trim();
             const phone = $('#memberPhone').value.trim();
             const role = $('#memberRole').value;
@@ -640,7 +731,7 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
             if (!name) { showToast('Enter member name', true); return; }
 
             const consumption = parseFloat($('#memberConsumption').value) || 0;
-            const body = { memberId, name, phone, role, joined: memberJoined.value, fee, feeStatus, feePaidAmount, consumption, notes };
+            const body = { memberId, pin, name, phone, role, joined: memberJoined.value, fee, feeStatus, feePaidAmount, consumption, notes };
 
             if (editingMemberId) {
                 const result = await api('/members/' + editingMemberId, { method: 'PUT', body });
@@ -760,6 +851,7 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         if (!m) return;
         editingMemberId = id;
         $('#memberIdInput').value = m.memberId || '';
+        $('#memberPinInput').value = m.pin || '';
         $('#memberName').value = m.name;
         $('#memberPhone').value = m.phone || '';
         $('#memberRole').value = m.role || 'Member';
@@ -831,10 +923,21 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
                 <td class="text-muted">${escapeHtml(m.notes || '—')}</td>
                 <td class="text-center text-nowrap">
                     <button class="btn btn-sm btn-outline-gold btn-edit-member me-1" title="Edit"><i class="bi bi-pencil"></i></button>
+                    <button class="btn btn-sm btn-outline-warning btn-reset-member-pin me-1" title="Reset PIN"><i class="bi bi-key"></i></button>
                     <button class="btn-icon-delete" title="Delete"><i class="bi bi-trash"></i></button>
                 </td>
             `;
             tr.querySelector('.btn-edit-member').addEventListener('click', () => editMember(m.id));
+            tr.querySelector('.btn-reset-member-pin').addEventListener('click', async () => {
+                const ok = confirm('Reset PIN for ' + m.name + ' (' + (m.memberId || 'No ID') + ') to 0000?');
+                if (!ok) return;
+                const result = await api('/members/' + m.id + '/reset-pin', { method: 'PUT' });
+                if (result.error) {
+                    showToast(result.error, true);
+                    return;
+                }
+                showToast('PIN reset to 0000 for ' + m.name);
+            });
             tr.querySelector('.btn-icon-delete').addEventListener('click', () => requestDelete('member', m.id));
             tbody.appendChild(tr);
         });
@@ -899,6 +1002,216 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         });
     }
 
+    // ---- Product Management ----
+    let editingProductId = null;
+
+    function initProductForm() {
+        const productForm = $('#productForm');
+        if (!productForm) return;
+
+        productForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const productId = $('#productIdInput').value.trim();
+            const name = $('#productNameInput').value.trim();
+            const category = $('#productCategoryInput').value.trim();
+            const buyingPrice = parseFloat($('#productBuyingPriceInput').value) || 0;
+            const sellingPrice = parseFloat($('#productSellingPriceInput').value) || 0;
+            const stockQty = parseFloat($('#productStockQtyInput').value) || 0;
+            const minStock = parseFloat($('#productMinStockInput').value) || 20;
+            const barcode = $('#productBarcodeInput').value.trim();
+            const supplier = $('#productSupplierInput').value.trim();
+
+            if (!productId || !name) {
+                showToast('Product ID and Product Name are required', true);
+                return;
+            }
+
+            const body = { productId, name, category, buyingPrice, sellingPrice, stockQty, minStock, barcode, supplier };
+            let result;
+            if (editingProductId) {
+                result = await api('/products/' + editingProductId, { method: 'PUT', body });
+                if (result.error) { showToast(result.error, true); return; }
+                showToast('Product updated');
+            } else {
+                result = await api('/products', { method: 'POST', body });
+                if (result.error) { showToast(result.error, true); return; }
+                showToast('Product added');
+            }
+
+            editingProductId = null;
+            productForm.reset();
+            $('#productSubmitBtn').innerHTML = '<i class="bi bi-check-lg me-1"></i>Add Product';
+            await refreshAll();
+        });
+
+        const productSearch = $('#productSearch');
+        if (productSearch) productSearch.addEventListener('input', () => renderProductsTable());
+
+        const seedBtn = $('#btnSeedProducts');
+        if (seedBtn) {
+            seedBtn.addEventListener('click', async () => {
+                const seedItems = [
+                    { productId: 'PRD-RICE', name: 'Rice', category: 'Grocery', buyingPrice: 120, sellingPrice: 150, stockQty: 100, minStock: 20, barcode: '', supplier: 'Local Supplier' },
+                    { productId: 'PRD-TUNA', name: 'Tin Tuna', category: 'Canned Food', buyingPrice: 160, sellingPrice: 200, stockQty: 80, minStock: 20, barcode: '', supplier: 'Island Distributors' },
+                    { productId: 'PRD-NOODLES', name: 'Noodles', category: 'Dry Goods', buyingPrice: 45, sellingPrice: 60, stockQty: 200, minStock: 20, barcode: '', supplier: 'Island Distributors' },
+                    { productId: 'PRD-BISCUITS', name: 'Biscuits', category: 'Snacks', buyingPrice: 90, sellingPrice: 120, stockQty: 120, minStock: 20, barcode: '', supplier: 'Local Supplier' },
+                    { productId: 'PRD-SUGAR', name: 'Sugar', category: 'Grocery', buyingPrice: 170, sellingPrice: 220, stockQty: 70, minStock: 20, barcode: '', supplier: 'Wholesale Hub' },
+                    { productId: 'PRD-OIL', name: 'Cooking Oil', category: 'Grocery', buyingPrice: 260, sellingPrice: 320, stockQty: 60, minStock: 20, barcode: '', supplier: 'Wholesale Hub' },
+                ];
+
+                let added = 0;
+                let skipped = 0;
+                for (const item of seedItems) {
+                    const result = await api('/products', { method: 'POST', body: item });
+                    if (result && !result.error) added++;
+                    else skipped++;
+                }
+                await refreshAll();
+                showToast('Seed complete: ' + added + ' added, ' + skipped + ' skipped');
+            });
+        }
+    }
+
+    function editProduct(id) {
+        const p = products.find(x => x.id === id);
+        if (!p) return;
+        editingProductId = id;
+        $('#productIdInput').value = p.productId || '';
+        $('#productNameInput').value = p.name || '';
+        $('#productCategoryInput').value = p.category || '';
+        $('#productBuyingPriceInput').value = p.buyingPrice || 0;
+        $('#productSellingPriceInput').value = p.sellingPrice || 0;
+        $('#productStockQtyInput').value = p.stockQty || 0;
+        $('#productMinStockInput').value = p.minStock || 20;
+        $('#productBarcodeInput').value = p.barcode || '';
+        $('#productSupplierInput').value = p.supplier || '';
+        $('#productSubmitBtn').innerHTML = '<i class="bi bi-pencil me-1"></i>Update Product';
+        $('#tab-products').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function renderProductsTable() {
+        const tbody = $('#productsTableBody');
+        const noMsg = $('#noProductsMsg');
+        if (!tbody || !noMsg) return;
+
+        const q = ($('#productSearch')?.value || '').toLowerCase();
+        const filtered = products
+            .filter(p => !q
+                || (p.productId || '').toLowerCase().includes(q)
+                || (p.name || '').toLowerCase().includes(q)
+                || (p.category || '').toLowerCase().includes(q)
+                || (p.barcode || '').toLowerCase().includes(q)
+                || (p.supplier || '').toLowerCase().includes(q))
+            .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+        tbody.innerHTML = '';
+        noMsg.style.display = filtered.length ? 'none' : 'block';
+        $('#productCount').textContent = products.length;
+
+        filtered.forEach(p => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><span class="badge bg-dark border border-gold-subtle text-gold fw-bold">${escapeHtml(p.productId || '—')}</span></td>
+                <td><strong>${escapeHtml(p.name || '—')}</strong></td>
+                <td>${escapeHtml(p.category || '—')}</td>
+                <td class="text-danger">${formatCurrency(p.buyingPrice || 0)}</td>
+                <td class="text-success">${formatCurrency(p.sellingPrice || 0)}</td>
+                <td>${Number(p.stockQty || 0).toFixed(2)}</td>
+                <td>${Number(p.minStock || 20).toFixed(2)}</td>
+                <td>${escapeHtml(p.barcode || '—')}</td>
+                <td>${escapeHtml(p.supplier || '—')}</td>
+                <td class="text-center text-nowrap">
+                    <button class="btn btn-sm btn-outline-gold btn-edit-product me-1" title="Edit"><i class="bi bi-pencil"></i></button>
+                    <button class="btn-icon-delete" title="Delete"><i class="bi bi-trash"></i></button>
+                </td>
+            `;
+            tr.querySelector('.btn-edit-product').addEventListener('click', () => editProduct(p.id));
+            tr.querySelector('.btn-icon-delete').addEventListener('click', () => requestDelete('product', p.id));
+            tbody.appendChild(tr);
+        });
+    }
+
+    function renderInventoryTables() {
+        const invBody = $('#inventoryTableBody');
+        const noInvMsg = $('#noInventoryMsg');
+        const lowBody = $('#lowStockTableBody');
+        const noLowMsg = $('#noLowStockMsg');
+        const invProductSel = $('#invProduct');
+        if (!invBody || !lowBody || !invProductSel) return;
+
+        invProductSel.innerHTML = '<option value="">-- Select Product --</option>';
+        products.sort((a, b) => (a.name || '').localeCompare(b.name || '')).forEach(p => {
+            const opt = document.createElement('option');
+            opt.value = p.id;
+            opt.textContent = `${p.productId} - ${p.name}`;
+            invProductSel.appendChild(opt);
+        });
+
+        invBody.innerHTML = '';
+        noInvMsg.style.display = inventoryMovements.length ? 'none' : 'block';
+        inventoryMovements.forEach(mv => {
+            const p = products.find(x => x.id === mv.productId);
+            const tr = document.createElement('tr');
+            const typeBadge = mv.movementType === 'in'
+                ? '<span class="badge bg-success">Stock In</span>'
+                : mv.movementType === 'out'
+                    ? '<span class="badge bg-primary">Stock Out</span>'
+                    : '<span class="badge bg-danger">Damaged</span>';
+            tr.innerHTML = `
+                <td>${escapeHtml(mv.date)}</td>
+                <td>${escapeHtml(p ? `${p.productId} - ${p.name}` : 'Unknown Product')}</td>
+                <td>${typeBadge}</td>
+                <td>${Number(mv.qty || 0).toFixed(2)}</td>
+                <td>${escapeHtml(mv.notes || '—')}</td>
+            `;
+            invBody.appendChild(tr);
+        });
+
+        const lowList = products.filter(p => (p.stockQty || 0) < (p.minStock || 20));
+        lowBody.innerHTML = '';
+        noLowMsg.style.display = lowList.length ? 'none' : 'block';
+        lowList.forEach(p => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td>${escapeHtml(p.productId + ' - ' + p.name)}</td>
+                <td class="text-danger fw-bold">${Number(p.stockQty || 0).toFixed(2)}</td>
+                <td>${Number(p.minStock || 20).toFixed(2)}</td>
+                <td><span class="badge bg-danger">Low Stock</span></td>
+            `;
+            lowBody.appendChild(tr);
+        });
+    }
+
+    function initInventoryForm() {
+        const form = $('#inventoryForm');
+        const invDate = $('#invDate');
+        if (!form || !invDate) return;
+        invDate.value = todayISO();
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const body = {
+                date: $('#invDate').value,
+                productId: $('#invProduct').value,
+                movementType: $('#invType').value,
+                qty: parseFloat($('#invQty').value) || 0,
+                notes: $('#invNotes').value.trim(),
+            };
+            if (!body.productId || !body.qty) {
+                showToast('Select product and enter quantity', true);
+                return;
+            }
+            const result = await api('/inventory/movements', { method: 'POST', body });
+            if (result.error) {
+                showToast(result.error, true);
+                return;
+            }
+            form.reset();
+            invDate.value = todayISO();
+            showToast('Stock movement recorded');
+            await refreshAll();
+        });
+    }
+
     // ---- Refresh Everything ----
     async function refreshAll() {
         await loadAllData();
@@ -909,6 +1222,9 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         renderDebtsTable();
         renderMembersTable();
         renderViewMembersTable();
+        renderProductsTable();
+        renderInventoryTables();
+        populateSaleProductDropdown();
         populateDebtMemberDropdown();
         if (currentRole) {
             const isAdmin = currentRole === 'admin';
@@ -929,8 +1245,14 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         return r.value !== null ? parseInt(r.value) : 15;
     }
 
+    async function getLowStockThreshold() {
+        const r = await api('/settings/lowStockThreshold');
+        const parsed = parseFloat(r.value);
+        return Number.isFinite(parsed) && parsed > 0 ? parsed : 20;
+    }
+
     function isLockedOut() {
-        const saved = localStorage.getItem('kava_lockout');
+        const saved = localStorage.getItem('vbos_lockout');
         if (saved) {
             const data = JSON.parse(saved);
             failedAttempts = data.attempts || 0;
@@ -944,13 +1266,13 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         if (failedAttempts >= MAX_PIN_ATTEMPTS) {
             lockoutUntil = Date.now() + LOCKOUT_SECONDS * 1000;
         }
-        localStorage.setItem('kava_lockout', JSON.stringify({ attempts: failedAttempts, until: lockoutUntil }));
+        localStorage.setItem('vbos_lockout', JSON.stringify({ attempts: failedAttempts, until: lockoutUntil }));
     }
 
     function clearLockout() {
         failedAttempts = 0;
         lockoutUntil = 0;
-        localStorage.removeItem('kava_lockout');
+        localStorage.removeItem('vbos_lockout');
     }
 
     // ---- Session Timeout ----
@@ -998,11 +1320,18 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         const landing = $('#landingPage');
         const mainApp = $('#mainApp');
         const loginAdmin = $('#loginAdmin');
+        const loginMember = $('#loginMember');
         const adminPinBox = $('#adminPinBox');
+        const memberLoginBox = $('#memberLoginBox');
         const adminPinInput = $('#adminPin');
+        const memberLoginId = $('#memberLoginId');
+        const memberLoginPin = $('#memberLoginPin');
         const pinSubmit = $('#pinSubmit');
         const pinCancel = $('#pinCancel');
+        const memberLoginSubmit = $('#memberLoginSubmit');
+        const memberLoginCancel = $('#memberLoginCancel');
         const pinError = $('#pinError');
+        const memberLoginError = $('#memberLoginError');
         const pinLockout = $('#pinLockout');
         const lockoutTimerEl = $('#lockoutTimer');
         let lockoutInterval = null;
@@ -1028,8 +1357,9 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
             }, 500);
         }
 
-        async function enterApp(role) {
+        async function enterApp(role, member) {
             currentRole = role;
+            currentMemberId = member?.memberId || null;
             landing.classList.add('d-none');
             mainApp.classList.remove('d-none');
             applyRole();
@@ -1040,6 +1370,7 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         loginAdmin.addEventListener('click', () => {
             adminPinBox.style.display = 'block';
             loginAdmin.style.display = 'none';
+            loginMember.style.display = 'none';
             adminPinInput.value = '';
             pinError.style.display = 'none';
             pinLockout.style.display = 'none';
@@ -1056,7 +1387,7 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
             const pinCheck = await api('/auth/verify', { method: 'POST', body: { pin: adminPinInput.value } });
             if (pinCheck.valid) {
                 clearLockout();
-                enterApp('admin');
+                enterApp('admin', null);
             } else {
                 recordFailedAttempt();
                 if (isLockedOut()) {
@@ -1077,16 +1408,59 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         pinCancel.addEventListener('click', () => {
             adminPinBox.style.display = 'none';
             loginAdmin.style.display = '';
+            loginMember.style.display = '';
             pinError.style.display = 'none';
+        });
+
+        loginMember.addEventListener('click', () => {
+            memberLoginBox.style.display = 'block';
+            loginAdmin.style.display = 'none';
+            loginMember.style.display = 'none';
+            memberLoginId.value = '';
+            memberLoginPin.value = '';
+            memberLoginError.style.display = 'none';
+            memberLoginId.focus();
+        });
+
+        memberLoginSubmit.addEventListener('click', async () => {
+            const memberId = memberLoginId.value.trim();
+            const pin = memberLoginPin.value.trim();
+            if (!memberId || !pin) {
+                memberLoginError.style.display = 'block';
+                return;
+            }
+            const result = await api('/auth/member-login', { method: 'POST', body: { memberId, pin } });
+            if (result.valid) {
+                memberLoginError.style.display = 'none';
+                enterApp('member', result.member || null);
+            } else {
+                memberLoginError.style.display = 'block';
+                memberLoginPin.value = '';
+                memberLoginPin.focus();
+            }
+        });
+
+        memberLoginPin.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') memberLoginSubmit.click();
+        });
+
+        memberLoginCancel.addEventListener('click', () => {
+            memberLoginBox.style.display = 'none';
+            loginAdmin.style.display = '';
+            loginMember.style.display = '';
+            memberLoginError.style.display = 'none';
         });
 
         $('#logoutBtn').addEventListener('click', () => {
             currentRole = null;
+            currentMemberId = null;
             stopSessionMonitor();
             mainApp.classList.add('d-none');
             landing.classList.remove('d-none');
             adminPinBox.style.display = 'none';
+            memberLoginBox.style.display = 'none';
             loginAdmin.style.display = '';
+            loginMember.style.display = '';
             history.replaceState(null, '', location.pathname);
         });
     }
@@ -1101,6 +1475,8 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         'debts': { btn: '#tab-btn-debts', admin: false },
         'members': { btn: '#tab-btn-view-members', admin: false },
         'manage-members': { btn: '#tab-btn-members', admin: true },
+        'products': { btn: '#tab-btn-products', admin: true },
+        'inventory': { btn: '#tab-btn-inventory', admin: true },
         'report': { btn: '#tab-btn-report', admin: false },
         'security': { btn: '#tab-btn-security', admin: true },
     };
@@ -1148,12 +1524,15 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
     function applyRole() {
         const isAdmin = currentRole === 'admin';
         const roleLabel = $('#roleLabel');
-        roleLabel.textContent = isAdmin ? 'Admin' : 'View Only';
+        roleLabel.textContent = isAdmin ? 'Admin' : 'Member';
         roleLabel.className = 'badge ' + (isAdmin ? 'bg-gold' : 'bg-secondary-subtle');
 
         // Show/hide admin-only tab nav items
         $$('.nav-item[data-role="admin"]').forEach(item => {
             item.style.display = isAdmin ? '' : 'none';
+        });
+        $$('[data-role="member"]').forEach(item => {
+            item.style.display = isAdmin ? 'none' : '';
         });
 
         // Show/hide delete buttons and mark-as-paid buttons
@@ -1217,6 +1596,39 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         });
     }
 
+    function initMemberChangePinForm() {
+        const form = $('#memberChangePinForm');
+        if (!form) return;
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            if (!currentMemberId) {
+                showToast('Member session not found. Please login again.', true);
+                return;
+            }
+            const currentPin = $('#memberCurrentPin').value.trim();
+            const newPin = $('#memberNewPin').value.trim();
+            const confirmPin = $('#memberConfirmPin').value.trim();
+            if (!/^\d{4,8}$/.test(newPin)) {
+                showToast('New PIN must be 4-8 digits', true);
+                return;
+            }
+            if (newPin !== confirmPin) {
+                showToast('New PINs do not match', true);
+                return;
+            }
+            const result = await api('/auth/member-pin', {
+                method: 'PUT',
+                body: { memberId: currentMemberId, currentPin, newPin }
+            });
+            if (result.error) {
+                showToast(result.error, true);
+                return;
+            }
+            form.reset();
+            showToast('Your PIN was updated successfully');
+        });
+    }
+
     function initTimeoutSettings() {
         const sel = $('#timeoutSelect');
         const btn = $('#btnSaveTimeout');
@@ -1226,6 +1638,30 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
             await api('/settings/timeout', { method: 'PUT', body: { value: sel.value } });
             await resetSessionTimer();
             showToast('Timeout set to ' + (sel.value === '0' ? 'Never' : sel.value + ' minutes'));
+        });
+    }
+
+    function initLowStockSettings() {
+        const input = $('#lowStockThreshold');
+        const btn = $('#btnSaveLowStockThreshold');
+        if (!input || !btn) return;
+
+        getLowStockThreshold().then(v => {
+            lowStockThresholdKg = v;
+            input.value = String(v);
+            updateDashboard();
+        });
+
+        btn.addEventListener('click', async () => {
+            const val = parseFloat(input.value);
+            if (!Number.isFinite(val) || val <= 0) {
+                showToast('Enter a valid threshold in kg', true);
+                return;
+            }
+            lowStockThresholdKg = val;
+            await api('/settings/lowStockThreshold', { method: 'PUT', body: { value: String(val) } });
+            updateDashboard();
+            showToast('Low stock threshold set to ' + val + ' kg');
         });
     }
 
@@ -1239,9 +1675,13 @@ td{padding:7px 10px;border-bottom:1px solid #eee}
         initFilter();
         initDebtForm();
         initMemberForm();
+        initProductForm();
+        initInventoryForm();
         initReport();
         initChangePinForm();
+        initMemberChangePinForm();
         initTimeoutSettings();
+        initLowStockSettings();
         initRouter();
         // View Members search
         const viewSearch = $('#viewMemberSearch');

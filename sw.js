@@ -1,7 +1,7 @@
-// ===== Kava Sales Book — Service Worker =====
+// ===== VBOS Store — Service Worker =====
 'use strict';
 
-const CACHE_VERSION = 'kava-v2';
+const CACHE_VERSION = 'vbos-store-v3';
 const STATIC_ASSETS = [
     '/',
     '/index.html',

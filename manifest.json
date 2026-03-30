@@ -1,7 +1,7 @@
 {
-    "name": "Indigenous Trade Limited - Kava Sales Book",
-    "short_name": "Kava Sales",
-    "description": "Kava Sales & Profit Management for Manples Kava Coop",
+    "name": "VBOS Coop Store - Store Management System",
+    "short_name": "VBOS Store",
+    "description": "Store Sales, Inventory, and Expense Management",
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
